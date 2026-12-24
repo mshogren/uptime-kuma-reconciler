@@ -120,6 +120,7 @@ Add these annotations to your Ingress, IngressRoute, or HTTPRoute resources:
 |---|---|---|---|
 | `uptime-kuma.io/monitor` | Yes | — | Set to `"true"` to enable auto-discovery |
 | `uptime-kuma.io/monitor-type` | No | `http` | Monitor type: `http`, `keyword`, `ping`, `port` |
+| `uptime-kuma.io/monitor-url` | No | derived from the route hostname | Override the URL to monitor (e.g. an in-cluster Service URL when the public route is behind forwardAuth) |
 | `uptime-kuma.io/monitor-interval` | No | `60` | Check interval in seconds |
 | `uptime-kuma.io/monitor-group` | No | — | Group name (created automatically if it doesn't exist) |
 
