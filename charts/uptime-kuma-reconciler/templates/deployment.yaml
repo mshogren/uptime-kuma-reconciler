@@ -14,10 +14,15 @@ spec:
     metadata:
       labels:
         {{- include "uptime-kuma-reconciler.selectorLabels" . | nindent 8 }}
-      {{- with .Values.podAnnotations }}
       annotations:
+        checksum/script: {{ printf "%s%s" (.Files.Get "files/reconciler.py") (.Files.Get "files/requirements.txt") | sha256sum | quote }}
+        checksum/config: {{ printf "%s|%s|%s" (toString .Values.kumaUrl) (toString .Values.resyncInterval) (toString .Values.logLevel) | sha256sum | quote }}
+        {{- if .Values.staticMonitors.enabled }}
+        checksum/static-monitors: {{ toYaml .Values.staticMonitors | sha256sum | quote }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
     spec:
       serviceAccountName: {{ include "uptime-kuma-reconciler.serviceAccountName" . }}
       containers:
