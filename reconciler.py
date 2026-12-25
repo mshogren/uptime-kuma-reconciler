@@ -209,6 +209,7 @@ log = logging.getLogger("reconciler")
 
 ANNOTATION_ENABLED = "uptime-kuma.io/monitor"
 ANNOTATION_TYPE = "uptime-kuma.io/monitor-type"
+ANNOTATION_URL = "uptime-kuma.io/monitor-url"
 ANNOTATION_INTERVAL = "uptime-kuma.io/monitor-interval"
 ANNOTATION_GROUP = "uptime-kuma.io/monitor-group"
 MANAGED_TAG = "managed-by-reconciler"
@@ -362,7 +363,7 @@ def reconcile_resource(api, resource, managed, tag_id):
                 log.error("Failed to delete monitor %s: %s", key, e)
         return
 
-    url = extract_url_from_resource(resource)
+    url = (annotations.get(ANNOTATION_URL) or "").strip() or extract_url_from_resource(resource)
     if not url:
         log.warning("Cannot extract URL from %s, skipping", key)
         return
