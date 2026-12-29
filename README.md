@@ -6,6 +6,7 @@ A Kubernetes controller that automatically discovers Ingress resources and manag
 - **Static monitors** — Define monitors for non-Kubernetes hosts (network devices, VMs, databases) via a simple YAML ConfigMap
 - **Reconciliation loop** — Continuously syncs state, creating new monitors, updating changed ones, and removing orphans
 - **Safe tagging** — All managed monitors are tagged with `managed-by-reconciler` so manually-created monitors are never touched
+- **Self-healing connection** — Reconnects and re-authenticates if the Uptime Kuma Socket.IO connection fails, refreshes stale monitor lists, and removes duplicate managed monitors
 
 ## Why Not kuma-ingress-watcher?
 
