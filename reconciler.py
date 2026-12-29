@@ -85,28 +85,66 @@ class UptimeKumaApi:
         self.url = url.rstrip("/")
         self.timeout = timeout
         self._monitor_list = {}
-        self._ml_event = threading.Event()
+        self._ml_cond = threading.Condition()
+        self._ml_version = 0
+        self._username = None
+        self._password = None
+        self._token = ""
+        self._logged_in = False
+        self.sio = None
+        self._open_socket()
+
+    def _open_socket(self):
+        if self.sio is not None:
+            try:
+                self.sio.disconnect()
+            except Exception:
+                pass
+        self._logged_in = False
         self.sio = socketio.Client(
             reconnection=False, logger=False, engineio_logger=False
         )
 
         @self.sio.on("monitorList")
         def _on_monitor_list(data):
-            self._monitor_list = data or {}
-            self._ml_event.set()
+            with self._ml_cond:
+                self._monitor_list = data or {}
+                self._ml_version += 1
+                self._ml_cond.notify_all()
 
         self.sio.connect(
             self.url,
             socketio_path="socket.io",
             transports=["websocket", "polling"],
             wait=True,
-            wait_timeout=timeout,
+            wait_timeout=self.timeout,
         )
 
-    def login(self, username, password, token=""):
-        payload = {"username": username, "password": password}
-        if token:
-            payload["token"] = token
+    def _is_connected(self):
+        if self.sio is None:
+            return False
+        if not getattr(self.sio, "connected", False):
+            return False
+        namespaces = getattr(self.sio, "namespaces", None)
+        if namespaces is not None and "/" not in namespaces:
+            return False
+        return True
+
+    def _monitor_version(self):
+        with self._ml_cond:
+            return self._ml_version
+
+    def _wait_for_monitor_list(self, version, timeout):
+        with self._ml_cond:
+            return self._ml_cond.wait_for(
+                lambda: self._ml_version > version, timeout=timeout
+            )
+
+    def _login_on_socket(self):
+        payload = {"username": self._username, "password": self._password}
+        if self._token:
+            payload["token"] = self._token
+        version = self._monitor_version()
         res = self.sio.call("login", payload, timeout=self.timeout)
         if not (isinstance(res, dict) and res.get("ok")):
             if isinstance(res, dict) and res.get("tokenRequired"):
@@ -114,17 +152,92 @@ class UptimeKumaApi:
                     "Uptime Kuma requires 2FA but no token is configured"
                 )
             raise RuntimeError(f"login failed: {res}")
-        # Server auto-pushes monitorList after a successful login.
-        self._ml_event.wait(self.timeout)
+        if not self._wait_for_monitor_list(version, self.timeout):
+            raise RuntimeError("timed out waiting for monitorList after login")
+        self._logged_in = True
         return res
 
-    def _refresh_monitor_list(self):
-        """Best-effort wait for the server to push an updated monitorList
-        after a mutation, so the next get_monitors() reflects the change."""
-        self._ml_event.clear()
-        self._ml_event.wait(2)
+    def login(self, username, password, token=""):
+        self._username = username
+        self._password = password
+        self._token = token
+        if not self._is_connected():
+            self._open_socket()
+        try:
+            return self._login_on_socket()
+        except Exception:
+            self._open_socket()
+            return self._login_on_socket()
+
+    def _reconnect_and_login(self):
+        if not self._username:
+            raise RuntimeError("Not logged in")
+        self._open_socket()
+        self._login_on_socket()
+
+    def _ensure_ready(self):
+        if self._logged_in and self._is_connected():
+            return
+        self._reconnect_and_login()
+
+    def _sio_call(self, event, data=None, timeout=None):
+        timeout = self.timeout if timeout is None else timeout
+        if data is None:
+            return self.sio.call(event, timeout=timeout)
+        return self.sio.call(event, data, timeout=timeout)
+
+    def _call(self, event, data=None, retry=True):
+        self._ensure_ready()
+        try:
+            return self._sio_call(event, data)
+        except Exception as e:
+            self._logged_in = False
+            if not retry:
+                raise
+            log.warning(
+                "Uptime Kuma socket call %s failed (%s); reconnecting and retrying",
+                event,
+                e,
+            )
+            self._reconnect_and_login()
+            return self._sio_call(event, data)
+
+    def _refresh_monitor_list(self, version=None, timeout=2):
+        """Wait for the server's monitorList push after a mutation.
+
+        If the push does not arrive, reconnect and log in so the cached list
+        is authoritative again rather than silently stale.
+        """
+        if version is None:
+            version = self._monitor_version()
+        if self._wait_for_monitor_list(version, timeout):
+            return True
+        log.warning("monitorList was not pushed; reconnecting to refresh it")
+        try:
+            self._reconnect_and_login()
+            return True
+        except Exception as e:
+            log.error("Could not refresh monitorList: %s", e)
+            return False
+
+    def _remove_cached(self, monitor_id):
+        for key in list(self._monitor_list or {}):
+            cid = int(key) if str(key).isdigit() else key
+            if cid == monitor_id or str(cid) == str(monitor_id):
+                self._monitor_list.pop(key, None)
+
+    def _find_by_name(self, name):
+        if not name:
+            return {}
+        for mid, m in (self._monitor_list or {}).items():
+            if m.get("name") == name:
+                mm = dict(m)
+                mm.setdefault("id", int(mid) if str(mid).isdigit() else mid)
+                return mm
+        return {}
 
     def get_monitors(self):
+        self._ensure_ready()
         monitors = []
         for mid, m in (self._monitor_list or {}).items():
             mm = dict(m)
@@ -140,15 +253,13 @@ class UptimeKumaApi:
         return {}
 
     def get_tags(self):
-        res = self.sio.call("getTags", timeout=self.timeout)
+        res = self._call("getTags")
         if isinstance(res, dict):
             return res.get("tags", [])
         return res or []
 
     def add_tag(self, name, color):
-        res = self.sio.call(
-            "addTag", {"name": name, "color": color}, timeout=self.timeout
-        )
+        res = self._call("addTag", {"name": name, "color": color})
         if not (isinstance(res, dict) and res.get("ok")):
             raise RuntimeError(f"addTag failed: {res}")
         tag = res.get("tag")
@@ -162,42 +273,79 @@ class UptimeKumaApi:
     def add_monitor(self, **kwargs):
         payload = {**V2_MONITOR_DEFAULTS, **kwargs}
         payload.pop("tags", None)  # add rejects tags; applied separately
-        res = self.sio.call("add", payload, timeout=self.timeout)
+        self._ensure_ready()
+        version = self._monitor_version()
+        try:
+            res = self._call("add", payload, retry=False)
+        except Exception as e:
+            # The add may have reached the server before the connection broke.
+            # Reconnect and check the fresh monitorList before declaring failure
+            # so a lost ack cannot cause the same monitor to be added again.
+            log.warning(
+                "Creating monitor %s failed or timed out (%s); refreshing before retry",
+                kwargs.get("name"),
+                e,
+            )
+            try:
+                self._reconnect_and_login()
+            except Exception as re:
+                log.error("Reconnect after add failure failed: %s", re)
+                raise
+            existing = self._find_by_name(kwargs.get("name"))
+            if existing:
+                return {"monitorID": existing.get("id")}
+            raise
         if not (isinstance(res, dict) and res.get("ok")):
             raise RuntimeError(f"add monitor failed: {res}")
-        self._refresh_monitor_list()
-        return {"monitorID": res.get("monitorID")}
+        monitor_id = res.get("monitorID")
+        if not self._refresh_monitor_list(version):
+            log.warning("Monitor %s created but monitorList refresh failed", kwargs.get("name"))
+        elif monitor_id is not None and not self._find_cached(monitor_id):
+            log.warning(
+                "Monitor %s (id=%s) missing from refreshed monitorList; reconnecting",
+                kwargs.get("name"),
+                monitor_id,
+            )
+            try:
+                self._reconnect_and_login()
+            except Exception as e:
+                log.error("Reconnect after add refresh failed: %s", e)
+        return {"monitorID": monitor_id}
 
     def edit_monitor(self, monitor_id, **kwargs):
         # v2 editMonitor expects the full monitor object; layer defaults <-
         # cached current <- changes so nothing required is left undefined.
+        self._ensure_ready()
         data = {**V2_MONITOR_DEFAULTS, **self._find_cached(monitor_id), **kwargs}
         data.pop("tags", None)
         data["id"] = monitor_id
-        res = self.sio.call("editMonitor", data, timeout=self.timeout)
+        version = self._monitor_version()
+        res = self._call("editMonitor", data)
         if not (isinstance(res, dict) and res.get("ok")):
             raise RuntimeError(f"editMonitor failed: {res}")
-        self._refresh_monitor_list()
+        self._refresh_monitor_list(version)
         return res
 
-    def delete_monitor(self, monitor_id):
-        res = self.sio.call("deleteMonitor", monitor_id, timeout=self.timeout)
+    def delete_monitor(self, monitor_id, refresh=True):
+        version = self._monitor_version()
+        res = self._call("deleteMonitor", monitor_id)
         if not (isinstance(res, dict) and res.get("ok")):
             raise RuntimeError(f"deleteMonitor failed: {res}")
-        self._refresh_monitor_list()
+        self._remove_cached(monitor_id)
+        if refresh:
+            self._refresh_monitor_list(version)
         return res
 
     def add_monitor_tag(self, tag_id, monitor_id, value=""):
-        res = self.sio.call(
-            "addMonitorTag", (tag_id, monitor_id, value), timeout=self.timeout
-        )
+        res = self._call("addMonitorTag", (tag_id, monitor_id, value))
         if not (isinstance(res, dict) and res.get("ok")):
             raise RuntimeError(f"addMonitorTag failed: {res}")
         return res
 
     def disconnect(self):
         try:
-            self.sio.disconnect()
+            if self.sio is not None:
+                self.sio.disconnect()
         except Exception:
             pass
 
@@ -239,7 +387,7 @@ def connect_kuma(url, username, password):
 
 
 def get_managed_monitors(api):
-    """Monitors we own, keyed by name.
+    """Monitors we own, keyed by name, removing duplicates as they are found.
 
     Deliberately keyed on name rather than on MANAGED_TAG alone. Creating a
     monitor is two API calls (add_monitor then add_monitor_tag); if the tag
@@ -249,9 +397,12 @@ def get_managed_monitors(api):
     26.7M heartbeat rows and a 3.6G kuma.db. Adopting an untagged monitor by
     name (and retagging it via ensure_tagged) makes reconcile idempotent
     even when tagging fails.
+
+    Older duplicates with the same name are deleted here, preferring a tagged
+    monitor and then the lowest id, so a previously broken run self-heals.
     """
     monitors = api.get_monitors()
-    managed = {}
+    grouped = {}
     for m in monitors:
         name = m.get("name", "")
         if not name:
@@ -264,10 +415,39 @@ def get_managed_monitors(api):
         # always ours regardless of name.
         if not m["_tagged"] and "/" not in name:
             continue
-        # A tagged monitor always wins over an untagged one of the same name.
-        if name not in managed or (m["_tagged"] and not managed[name].get("_tagged")):
-            managed[name] = m
+        grouped.setdefault(name, []).append(m)
+
+    managed = {}
+    for name, candidates in grouped.items():
+        candidates.sort(key=_monitor_sort_key)
+        keep = candidates[0]
+        managed[name] = keep
+        for duplicate in candidates[1:]:
+            log.warning(
+                "Removing duplicate monitor %s (id=%s; keeping id=%s)",
+                name,
+                duplicate.get("id"),
+                keep.get("id"),
+            )
+            try:
+                api.delete_monitor(duplicate["id"], refresh=False)
+            except Exception as e:
+                log.error(
+                    "Failed to delete duplicate monitor %s (id=%s): %s",
+                    name,
+                    duplicate.get("id"),
+                    e,
+                )
     return managed
+
+
+def _monitor_sort_key(monitor):
+    mid = monitor.get("id")
+    try:
+        mid_int = int(mid)
+    except (TypeError, ValueError):
+        mid_int = 0
+    return (0 if monitor.get("_tagged") else 1, mid_int)
 
 
 def ensure_tagged(api, tag_id, monitor, key):
